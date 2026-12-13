@@ -75,6 +75,15 @@ def path(project, name=''):
     return q
 
 
+def sanitize_zip_folder_name(raw_name):
+    stem = Path(raw_name.replace('\\', '/')).name
+    if stem.lower().endswith('.zip'):
+        stem = stem[:-4]
+    clean = ''.join(c if (c.isalnum() or c in '-_. ') else '_' for c in stem).strip(' .')
+    if not clean or clean in ('.', '..'):
+        clean = 'zip_bundle_' + secrets.token_hex(3)
+    return clean + '.zip'
+
 def safe_extract_zip(p, file_storage):
     raw = file_storage.read()
     if not raw:
@@ -87,6 +96,12 @@ def safe_extract_zip(p, file_storage):
     entries = [i for i in zf.infolist() if not i.is_dir()]
     if not entries:
         abort(400, 'ZIP archive contains no files')
+
+    folder_name = sanitize_zip_folder_name(file_storage.filename or 'archive.zip')
+    target_dir = path(p, folder_name)
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
 
     parts_list = [Path(i.filename.replace('\\', '/')).parts for i in entries]
     valid_parts = [pts for pts in parts_list if pts and not any(x.startswith('.') or x == '__MACOSX' for x in pts)]
@@ -106,13 +121,13 @@ def safe_extract_zip(p, file_storage):
             pts = pts[1:]
             if not pts:
                 continue
-        clean_rel = '/'.join(pts)
+        clean_rel = folder_name + '/' + '/'.join(pts)
         dest = path(p, clean_rel)
         dest.parent.mkdir(parents=True, exist_ok=True)
         with zf.open(info) as zsrc, open(dest, 'wb') as zout:
             shutil.copyfileobj(zsrc, zout)
         extracted += 1
-    return extracted
+    return extracted, folder_name
 
 def clear_project_files(p):
     base = path(p)
@@ -318,8 +333,8 @@ def upload_zip(p):
     zf = request.files.get('zipfile')
     if not zf or not zf.filename:
         abort(400, 'Select a .zip file first')
-    extracted = safe_extract_zip(p, zf)
-    return jsonify(ok=True, extracted=extracted, files=list_project_files(p))
+    extracted, folder_name = safe_extract_zip(p, zf)
+    return jsonify(ok=True, extracted=extracted, folder=folder_name, files=list_project_files(p))
 
 @app.route('/api/file/<p>/<path:n>', methods=['GET', 'POST', 'DELETE'])
 def file(p, n):
@@ -328,7 +343,10 @@ def file(p, n):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(data()['content'], encoding='utf8')
     elif request.method == 'DELETE':
-        f.unlink()
+        if f.is_dir():
+            shutil.rmtree(f)
+        elif f.exists() or f.is_symlink():
+            f.unlink()
     else:
         return jsonify(content=f.read_text(encoding='utf8'))
     return jsonify(ok=True)
@@ -373,6 +391,26 @@ def task(tid, action):
     stop(t)
     if action == 'restart':
         return jsonify(id=launch(t['project'], t['file'], None if t.get('is_file') else t['cmd']))
+    if action == 'delete':
+        with LOCK:
+            try:
+                t['log'].unlink(missing_ok=True)
+            except Exception:
+                pass
+            TASKS.pop(tid, None)
+    return jsonify(ok=True)
+
+@app.delete('/api/tasks/<p>')
+def clear_admin_tasks(p):
+    with LOCK:
+        for tid, t in list(TASKS.items()):
+            if t['project'] == p:
+                stop(t)
+                try:
+                    t['log'].unlink(missing_ok=True)
+                except Exception:
+                    pass
+                TASKS.pop(tid, None)
     return jsonify(ok=True)
 
 @app.get('/api/log/<tid>')
@@ -525,8 +563,8 @@ def proj_upload_zip(p):
     zf = request.files.get('zipfile')
     if not zf or not zf.filename:
         abort(400, 'Select a .zip file first')
-    extracted = safe_extract_zip(p, zf)
-    return jsonify(ok=True, extracted=extracted, files=list_project_files(p))
+    extracted, folder_name = safe_extract_zip(p, zf)
+    return jsonify(ok=True, extracted=extracted, folder=folder_name, files=list_project_files(p))
 
 @app.route('/p/<p>/api/file/<path:n>', methods=['GET', 'POST', 'DELETE'])
 def proj_file(p, n):
@@ -535,7 +573,10 @@ def proj_file(p, n):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(data()['content'], encoding='utf8')
     elif request.method == 'DELETE':
-        f.unlink()
+        if f.is_dir():
+            shutil.rmtree(f)
+        elif f.exists() or f.is_symlink():
+            f.unlink()
     else:
         return jsonify(content=f.read_text(encoding='utf8'))
     return jsonify(ok=True)
@@ -580,6 +621,26 @@ def proj_task(p, tid, action):
     stop(t)
     if action == 'restart':
         return jsonify(id=launch(t['project'], t['file'], None if t.get('is_file') else t['cmd']))
+    if action == 'delete':
+        with LOCK:
+            try:
+                t['log'].unlink(missing_ok=True)
+            except Exception:
+                pass
+            TASKS.pop(tid, None)
+    return jsonify(ok=True)
+
+@app.delete('/p/<p>/api/tasks')
+def proj_clear_tasks(p):
+    with LOCK:
+        for tid, t in list(TASKS.items()):
+            if t['project'] == p:
+                stop(t)
+                try:
+                    t['log'].unlink(missing_ok=True)
+                except Exception:
+                    pass
+                TASKS.pop(tid, None)
     return jsonify(ok=True)
 
 @app.get('/p/<p>/api/log/<tid>')
@@ -826,6 +887,30 @@ BASE_CSS = r'''
   .row-inputs{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
   .row-inputs input{flex:1;min-width:130px}
 
+  .zip-crumb{
+    display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;
+    margin-top:8px;padding:9px 13px;border-radius:13px;
+    background:linear-gradient(135deg, rgba(56,189,248,0.16), rgba(168,85,247,0.14));
+    backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+    border:1px solid rgba(56,189,248,0.38);
+    box-shadow:0 6px 20px rgba(0,0,0,0.3);
+  }
+  .zip-crumb-path{font-size:12.5px;font-weight:700;color:#bae6fd;display:flex;align-items:center;gap:6px}
+  .line.zip-folder{
+    background:linear-gradient(135deg, rgba(16,32,58,0.68), rgba(12,22,42,0.78));
+    border-color:rgba(56,189,248,0.32);
+  }
+  .line.zip-folder:hover{
+    border-color:rgba(56,189,248,0.62);
+    background:linear-gradient(135deg, rgba(20,40,72,0.8), rgba(14,26,48,0.88));
+    box-shadow:0 8px 22px rgba(56,189,248,0.14);
+  }
+  .zip-tag{
+    display:inline-block;padding:2px 8px;border-radius:99px;font-size:10.5px;font-weight:700;
+    background:rgba(56,189,248,0.16);color:#7dd3fc;border:1px solid rgba(56,189,248,0.35);
+    margin-left:6px;vertical-align:middle;
+  }
+
   #toast{
     position:fixed;bottom:18px;right:18px;z-index:9999;
     padding:11px 16px;border-radius:12px;font-size:13px;font-weight:600;
@@ -932,11 +1017,15 @@ CLIENT_PANEL_HTML = r'''<!doctype html>
       <button id="new">+ Create File</button>
     </div>
     <div class="file-toolbar">
-      <span class="file-toolbar-info" id="fileCountLabel">0 files</span>
+      <span class="file-toolbar-info" id="fileCountLabel">0 items</span>
       <div class="file-toolbar-btns">
         <button id="toggleHideFiles" class="warn">👁 Hide All File</button>
         <button id="deleteAllFiles" class="danger">🗑 Delete File</button>
       </div>
+    </div>
+    <div id="zipCrumb" class="zip-crumb" hidden>
+      <span class="zip-crumb-path" id="zipCrumbText">📦 archive.zip</span>
+      <button id="zipBackBtn" class="share">⬅ Back to Main</button>
     </div>
     <div id="files" style="margin-top:6px"></div>
 
@@ -958,6 +1047,13 @@ CLIENT_PANEL_HTML = r'''<!doctype html>
 
   <section class="glass-card">
     <h2>Running Processes (Multi-File Support)</h2>
+    <div class="file-toolbar" style="margin-top:0;margin-bottom:8px">
+      <span class="file-toolbar-info" id="taskToolbarLabel">0 processes</span>
+      <div class="file-toolbar-btns">
+        <button id="toggleHideTasks" class="warn">👁 Hide</button>
+        <button id="deleteAllTasks" class="danger">🗑 Delete</button>
+      </div>
+    </div>
     <div id="tasks"></div>
 
     <h2 style="margin-top:18px">Interactive Live Terminal (Send Input & Logs)</h2>
@@ -980,7 +1076,7 @@ CLIENT_PANEL_HTML = r'''<!doctype html>
 const $=id=>document.getElementById(id);
 const PROJ={{ project|tojson }};
 const BASE='/p/'+encodeURIComponent(PROJ);
-let csrf={{ csrf|tojson }},selected='',lastTasksJson='',lastLogText='',filesHidden=false;
+let csrf={{ csrf|tojson }},selected='',lastTasksJson='',lastLogText='',filesHidden=false,tasksHidden=false,currentZip='';
 const enc=encodeURIComponent;
 
 function fmtUp(s){
@@ -1023,39 +1119,99 @@ async function lockWorkspace(){
   location.reload();
 }
 
+function fmtSize(b){
+  if(b<1024)return b+' B';
+  if(b<1048576)return (b/1024).toFixed(1)+' KB';
+  return (b/1048576).toFixed(2)+' MB';
+}
+
+function renderFileRow(f){
+  let n=f.name.split('/').map(enc).join('/');
+  let label=currentZip ? f.name.slice(currentZip.length+1) : f.name;
+  let d=row($('files'),`${label} · ${fmtSize(f.size)}`);
+  d.append(
+    button('View / Edit',async()=>{
+      let a=await api('/api/file/'+n);
+      $('fn').value=f.name;$('content').value=a.content;$('edit').hidden=false;
+    }),
+    button('Download',()=>window.open(BASE+'/download/'+n)),
+    button('Delete',async()=>{
+      if(confirm('Delete '+label+'?')){await api('/api/file/'+n,'DELETE');await loadFiles();toast('File deleted')}
+    },'danger')
+  );
+  if(/\.(py|js|sh)$/i.test(f.name)){
+    d.append(button('▶ Run',async()=>{
+      selected=(await api('/api/run','POST',{file:f.name})).id;
+      lastTasksJson='';lastLogText='';await refresh();toast('Started '+label);
+      $('stdinInput').focus();
+    },'primary'));
+  }
+  if(/\.html?$/i.test(f.name)){
+    d.append(button('Preview ↗',()=>window.open(BASE+'/hosted/'+n),'share'));
+  }
+}
+
 async function loadFiles(){
   let list=await api('/api/files');
   if(!list)return;
-  $('fileCountLabel').textContent=list.length+(list.length===1?' file':' files')+(filesHidden?' (Hidden)':'');
   $('files').replaceChildren();
-  if(!list.length){
+
+  if(currentZip){
+    let inside=list.filter(f=>f.name.startsWith(currentZip+'/'));
+    if(!inside.length){
+      currentZip='';
+    }else{
+      $('zipCrumb').hidden=false;
+      $('zipCrumbText').textContent='📦 Inside: '+currentZip+' ('+inside.length+' files)';
+      $('fileCountLabel').textContent=inside.length+' files in '+currentZip+(filesHidden?' (Hidden)':'');
+      for(let f of inside)renderFileRow(f);
+      return;
+    }
+  }
+
+  $('zipCrumb').hidden=true;
+  let zipGroups=new Map();
+  let rootFiles=[];
+  for(let f of list){
+    let slash=f.name.indexOf('/');
+    if(slash>0){
+      let top=f.name.slice(0,slash);
+      if(!zipGroups.has(top))zipGroups.set(top,{count:0,size:0});
+      let g=zipGroups.get(top);g.count++;g.size+=f.size;
+    }else{
+      rootFiles.push(f);
+    }
+  }
+
+  let totalItems=zipGroups.size+rootFiles.length;
+  $('fileCountLabel').textContent=totalItems+(totalItems===1?' item':' items')+(filesHidden?' (Hidden)':'');
+  if(!totalItems){
     $('files').innerHTML='<div style="color:var(--muted);font-size:13px;padding:8px">No files yet. Upload files, upload a .zip, or create a file above.</div>';
     return;
   }
-  for(let f of list){
-    let n=f.name.split('/').map(enc).join('/');
-    let d=row($('files'),`${f.name} · ${f.size} B`);
+
+  for(let [zname,info] of zipGroups.entries()){
+    let d=document.createElement('div');
+    d.className='line zip-folder';
+    let s=document.createElement('span');
+    s.innerHTML=`📦 <b>${zname}</b> <span class="zip-tag">${info.count} files · ${fmtSize(info.size)}</span>`;
+    s.style.cursor='pointer';
+    s.onclick=()=>{currentZip=zname;loadFiles()};
+    d.append(s);
     d.append(
-      button('View / Edit',async()=>{
-        let a=await api('/api/file/'+n);
-        $('fn').value=f.name;$('content').value=a.content;$('edit').hidden=false;
-      }),
-      button('Download',()=>window.open(BASE+'/download/'+n)),
-      button('Delete',async()=>{
-        if(confirm('Delete '+f.name+'?')){await api('/api/file/'+n,'DELETE');await loadFiles();toast('File deleted')}
+      button('📂 Open',()=>{currentZip=zname;loadFiles()},'share'),
+      button('🗑 Delete',async()=>{
+        if(confirm('Delete entire ZIP folder '+zname+' and its '+info.count+' files?')){
+          await api('/api/file/'+enc(zname),'DELETE');
+          await loadFiles();
+          toast('Deleted '+zname);
+        }
       },'danger')
     );
-    if(/\.(py|js|sh)$/i.test(f.name)){
-      d.append(button('▶ Run',async()=>{
-        selected=(await api('/api/run','POST',{file:f.name})).id;
-        lastTasksJson='';lastLogText='';await refresh();toast('Started '+f.name);
-        $('stdinInput').focus();
-      },'primary'));
-    }
-    if(/\.html?$/i.test(f.name)){
-      d.append(button('Preview ↗',()=>window.open(BASE+'/hosted/'+n),'share'));
-    }
+    $('files').append(d);
   }
+
+  for(let f of rootFiles)renderFileRow(f);
 }
 
 $('up').onclick=act(async()=>{
@@ -1075,8 +1231,9 @@ $('uploadZip').onchange=act(async()=>{
   fd.append('zipfile',zf);
   try{
     let res=await api('/api/upload-zip','POST',fd);
+    currentZip='';
     await loadFiles();
-    toast('ZIP extracted ('+(res.extracted||0)+' files)');
+    toast('ZIP added as '+(res.folder||'archive.zip')+' ('+(res.extracted||0)+' files)');
   }finally{
     $('uploadZip').value='';
   }
@@ -1089,11 +1246,31 @@ $('toggleHideFiles').onclick=()=>{
   loadFiles();
 };
 
+$('zipBackBtn').onclick=()=>{currentZip='';loadFiles()};
+
 $('deleteAllFiles').onclick=act(async()=>{
   if(!confirm('Delete ALL uploaded & extracted files in this project?'))return;
+  currentZip='';
   await api('/api/files','DELETE');
   await loadFiles();
   toast('All files deleted');
+});
+
+$('toggleHideTasks').onclick=()=>{
+  tasksHidden=!tasksHidden;
+  $('tasks').hidden=tasksHidden;
+  $('toggleHideTasks').textContent=tasksHidden?'👁 Show':'👁 Hide';
+  lastTasksJson='';
+  refresh();
+};
+
+$('deleteAllTasks').onclick=act(async()=>{
+  if(!confirm('Stop and delete ALL processes & logs from this list?'))return;
+  await api('/api/tasks','DELETE');
+  selected='';lastTasksJson='';lastLogText='';
+  $('log').textContent='All processes cleared.';
+  await refresh();
+  toast('All processes deleted');
 });
 
 $('new').onclick=()=>{
@@ -1134,16 +1311,25 @@ async function refresh(){
     let activeTask=s.tasks.find(x=>x.id===selected);
     $('termTarget').textContent=activeTask ? `${activeTask.file} (${activeTask.status})` : 'No process selected';
 
-    let snap=JSON.stringify({tasks:s.tasks,selected});
+    $('taskToolbarLabel').textContent=s.tasks.length+(s.tasks.length===1?' process':' processes')+(tasksHidden?' (Hidden)':'');
+    let snap=JSON.stringify({tasks:s.tasks,selected,tasksHidden});
     if(snap!==lastTasksJson){
       lastTasksJson=snap;
       $('tasks').replaceChildren();
+      if(!s.tasks.length){
+        $('tasks').innerHTML='<div style="color:var(--muted);font-size:13px;padding:6px">No running or recent processes.</div>';
+      }
       for(let t of s.tasks){
         let d=row($('tasks'),`${t.file} | PID ${t.pid} | ${t.status} | Up: ${fmtUp(t.uptime)} | ${t.ram} MB`,t.id===selected);
         d.append(
           button('Console',async()=>{selected=t.id;lastTasksJson='';lastLogText='';await refresh();$('stdinInput').focus()}),
           button('Stop',async()=>{await api('/api/task/'+t.id+'/stop','POST');lastTasksJson='';await refresh();toast('Stopped')},'danger'),
-          button('Restart',async()=>{selected=(await api('/api/task/'+t.id+'/restart','POST')).id;lastTasksJson='';lastLogText='';await refresh();toast('Restarted')},'share')
+          button('Restart',async()=>{selected=(await api('/api/task/'+t.id+'/restart','POST')).id;lastTasksJson='';lastLogText='';await refresh();toast('Restarted')},'share'),
+          button('Delete',async()=>{
+            await api('/api/task/'+t.id+'/delete','POST');
+            if(selected===t.id){selected='';lastLogText='';$('log').textContent='Process deleted.';}
+            lastTasksJson='';await refresh();toast('Process removed');
+          },'danger')
         );
       }
     }
@@ -1265,11 +1451,15 @@ HTML = r'''<!doctype html>
         <button id="new">+ New File</button>
       </div>
       <div class="file-toolbar">
-        <span class="file-toolbar-info" id="adminFileCountLabel">0 files</span>
+        <span class="file-toolbar-info" id="adminFileCountLabel">0 items</span>
         <div class="file-toolbar-btns">
           <button id="toggleHideFiles" class="warn">👁 Hide All File</button>
           <button id="deleteAllFiles" class="danger">🗑 Delete File</button>
         </div>
+      </div>
+      <div id="adminZipCrumb" class="zip-crumb" hidden>
+        <span class="zip-crumb-path" id="adminZipCrumbText">📦 archive.zip</span>
+        <button id="adminZipBackBtn" class="share">⬅ Back to Main</button>
       </div>
       <div id="files" style="margin-top:6px"></div>
       <div id="edit" hidden style="margin-top:14px">
@@ -1290,6 +1480,13 @@ HTML = r'''<!doctype html>
 
     <section class="glass-card">
       <h2>All Running Tasks</h2>
+      <div class="file-toolbar" style="margin-top:0;margin-bottom:8px">
+        <span class="file-toolbar-info" id="adminTaskToolbarLabel">0 processes</span>
+        <div class="file-toolbar-btns">
+          <button id="toggleHideTasks" class="warn">👁 Hide</button>
+          <button id="deleteAllTasks" class="danger">🗑 Delete</button>
+        </div>
+      </div>
       <div id="tasks"></div>
 
       <h2 style="margin-top:18px">Interactive Live Terminal (Send Input & Logs)</h2>
@@ -1382,7 +1579,7 @@ HTML = r'''<!doctype html>
 
 <script>
 const $=id=>document.getElementById(id);
-let csrf={{csrf|tojson}},project='',selected='',editingProject='',lastTasksJson='',lastLogText='',filesHidden=false;
+let csrf={{csrf|tojson}},project='',selected='',editingProject='',lastTasksJson='',lastLogText='',filesHidden=false,tasksHidden=false,currentZip='';
 let statsOpen=false,inspectProj='',inspectTaskId='',lastInspectLog='';
 const enc=encodeURIComponent;
 
@@ -1618,7 +1815,7 @@ async function load(){
     let isSel=(p===project);
     let d=row($('projects'),(isSel?'● ':'')+p,isSel);
     d.append(
-      button('Open',async()=>{project=p;$('edit').hidden=true;await load()}),
+      button('Open',async()=>{project=p;currentZip='';$('edit').hidden=true;await load()}),
       button('👁 View',()=>openInspect(p),'purple'),
       button('Share',()=>openShareModal(p),'share'),
       button('Delete',async()=>{
@@ -1633,44 +1830,105 @@ async function load(){
   await files();
 }
 
+function fmtSize(b){
+  if(b<1024)return b+' B';
+  if(b<1048576)return (b/1024).toFixed(1)+' KB';
+  return (b/1048576).toFixed(2)+' MB';
+}
+
+function renderAdminFileRow(p, f){
+  let n=f.name.split('/').map(enc).join('/');
+  let label=currentZip ? f.name.slice(currentZip.length+1) : f.name;
+  let d=row($('files'),`${label} · ${fmtSize(f.size)}`);
+  d.append(
+    button('Edit',async()=>{
+      let a=await api('/api/file/'+p+'/'+n);
+      editingProject=project;$('fn').value=f.name;$('content').value=a.content;$('edit').hidden=false;
+    }),
+    button('Download',()=>window.open('/download/'+p+'/'+n)),
+    button('Delete',async()=>{
+      if(confirm('Delete '+label+'?')){await api('/api/file/'+p+'/'+n,'DELETE');await files();toast('Deleted')}
+    },'danger')
+  );
+  if(/\.(py|js|sh)$/i.test(f.name)){
+    d.append(button('▶ Run',async()=>{
+      selected=(await api('/api/run','POST',{project,file:f.name})).id;
+      lastTasksJson='';lastLogText='';await refresh();toast('Started '+label);
+      $('adminStdinInput').focus();
+    },'primary'));
+  }
+  if(/\.html?$/i.test(f.name)){
+    d.append(button('Preview',()=>window.open('/hosted/'+p+'/'+n),'share'));
+  }
+}
+
 async function files(){
   $('files').replaceChildren();
   $('title').textContent='File Manager / '+(project||'No project selected');
   if(!project){
-    $('adminFileCountLabel').textContent='0 files';
+    $('adminFileCountLabel').textContent='0 items';
+    $('adminZipCrumb').hidden=true;
     return;
   }
   let p=enc(project);
   let list=await api('/api/files/'+p);
-  $('adminFileCountLabel').textContent=list.length+(list.length===1?' file':' files')+(filesHidden?' (Hidden)':'');
-  if(!list.length){
+
+  if(currentZip){
+    let inside=list.filter(f=>f.name.startsWith(currentZip+'/'));
+    if(!inside.length){
+      currentZip='';
+    }else{
+      $('adminZipCrumb').hidden=false;
+      $('adminZipCrumbText').textContent='📦 Inside: '+currentZip+' ('+inside.length+' files)';
+      $('adminFileCountLabel').textContent=inside.length+' files in '+currentZip+(filesHidden?' (Hidden)':'');
+      for(let f of inside)renderAdminFileRow(p, f);
+      return;
+    }
+  }
+
+  $('adminZipCrumb').hidden=true;
+  let zipGroups=new Map();
+  let rootFiles=[];
+  for(let f of list){
+    let slash=f.name.indexOf('/');
+    if(slash>0){
+      let top=f.name.slice(0,slash);
+      if(!zipGroups.has(top))zipGroups.set(top,{count:0,size:0});
+      let g=zipGroups.get(top);g.count++;g.size+=f.size;
+    }else{
+      rootFiles.push(f);
+    }
+  }
+
+  let totalItems=zipGroups.size+rootFiles.length;
+  $('adminFileCountLabel').textContent=totalItems+(totalItems===1?' item':' items')+(filesHidden?' (Hidden)':'');
+  if(!totalItems){
     $('files').innerHTML='<div style="color:var(--muted);font-size:13px;padding:8px">No files yet. Upload files, upload a .zip, or create a file above.</div>';
     return;
   }
-  for(let f of list){
-    let n=f.name.split('/').map(enc).join('/');
-    let d=row($('files'),`${f.name} · ${f.size} B`);
+
+  for(let [zname,info] of zipGroups.entries()){
+    let d=document.createElement('div');
+    d.className='line zip-folder';
+    let s=document.createElement('span');
+    s.innerHTML=`📦 <b>${zname}</b> <span class="zip-tag">${info.count} files · ${fmtSize(info.size)}</span>`;
+    s.style.cursor='pointer';
+    s.onclick=()=>{currentZip=zname;files()};
+    d.append(s);
     d.append(
-      button('Edit',async()=>{
-        let a=await api('/api/file/'+p+'/'+n);
-        editingProject=project;$('fn').value=f.name;$('content').value=a.content;$('edit').hidden=false;
-      }),
-      button('Download',()=>window.open('/download/'+p+'/'+n)),
-      button('Delete',async()=>{
-        if(confirm('Delete '+f.name+'?')){await api('/api/file/'+p+'/'+n,'DELETE');await files();toast('Deleted')}
+      button('📂 Open',()=>{currentZip=zname;files()},'share'),
+      button('🗑 Delete',async()=>{
+        if(confirm('Delete entire ZIP folder '+zname+' and its '+info.count+' files?')){
+          await api('/api/file/'+p+'/'+enc(zname),'DELETE');
+          await files();
+          toast('Deleted '+zname);
+        }
       },'danger')
     );
-    if(/\.(py|js|sh)$/i.test(f.name)){
-      d.append(button('▶ Run',async()=>{
-        selected=(await api('/api/run','POST',{project,file:f.name})).id;
-        lastTasksJson='';lastLogText='';await refresh();toast('Started '+f.name);
-        $('adminStdinInput').focus();
-      },'primary'));
-    }
-    if(/\.html?$/i.test(f.name)){
-      d.append(button('Preview',()=>window.open('/hosted/'+p+'/'+n),'share'));
-    }
+    $('files').append(d);
   }
+
+  for(let f of rootFiles)renderAdminFileRow(p, f);
 }
 
 $('pw').addEventListener('keydown',e=>{if(e.key==='Enter')$('login').click()});
@@ -1709,8 +1967,9 @@ $('uploadZip').onchange=act(async()=>{
   fd.append('zipfile',zf);
   try{
     let res=await api('/api/upload-zip/'+p,'POST',fd);
+    currentZip='';
     await files();
-    toast('ZIP extracted ('+(res.extracted||0)+' files)');
+    toast('ZIP added as '+(res.folder||'archive.zip')+' ('+(res.extracted||0)+' files)');
   }finally{
     $('uploadZip').value='';
   }
@@ -1723,12 +1982,33 @@ $('toggleHideFiles').onclick=()=>{
   files();
 };
 
+$('adminZipBackBtn').onclick=()=>{currentZip='';files()};
+
 $('deleteAllFiles').onclick=act(async()=>{
   let p=requireProject();
   if(!confirm('Delete ALL uploaded & extracted files in '+project+'?'))return;
+  currentZip='';
   await api('/api/files/'+p,'DELETE');
   await files();
   toast('All files deleted');
+});
+
+$('toggleHideTasks').onclick=()=>{
+  tasksHidden=!tasksHidden;
+  $('tasks').hidden=tasksHidden;
+  $('toggleHideTasks').textContent=tasksHidden?'👁 Show':'👁 Hide';
+  lastTasksJson='';
+  refresh();
+};
+
+$('deleteAllTasks').onclick=act(async()=>{
+  let p=requireProject();
+  if(!confirm('Stop and delete ALL processes & logs in '+project+'?'))return;
+  await api('/api/tasks/'+p,'DELETE');
+  selected='';lastTasksJson='';lastLogText='';
+  $('log').textContent='All processes cleared.';
+  await refresh();
+  toast('All processes deleted');
 });
 
 $('new').onclick=act(()=>{
@@ -1770,16 +2050,25 @@ async function refresh(){
     let activeTask=s.tasks.find(x=>x.id===selected);
     $('adminTermTarget').textContent=activeTask ? `${activeTask.project} / ${activeTask.file} (${activeTask.status})` : 'No process selected';
 
-    let snap=JSON.stringify({tasks:s.tasks,selected});
+    $('adminTaskToolbarLabel').textContent=s.tasks.length+(s.tasks.length===1?' process':' processes')+(tasksHidden?' (Hidden)':'');
+    let snap=JSON.stringify({tasks:s.tasks,selected,tasksHidden});
     if(snap!==lastTasksJson){
       lastTasksJson=snap;
       $('tasks').replaceChildren();
+      if(!s.tasks.length){
+        $('tasks').innerHTML='<div style="color:var(--muted);font-size:13px;padding:6px">No running or recent processes.</div>';
+      }
       for(let t of s.tasks){
         let d=row($('tasks'),`${t.project} / ${t.file} | PID ${t.pid} | ${t.status} | Up: ${fmtUp(t.uptime)} | ${t.ram} MB`,t.id===selected);
         d.append(
           button('Console',async()=>{selected=t.id;lastTasksJson='';lastLogText='';await refresh();$('adminStdinInput').focus()}),
           button('Kill',async()=>{await api('/api/task/'+t.id+'/stop','POST');lastTasksJson='';await refresh();toast('Killed')},'danger'),
-          button('Restart',async()=>{selected=(await api('/api/task/'+t.id+'/restart','POST')).id;lastTasksJson='';lastLogText='';await refresh();toast('Restarted')},'share')
+          button('Restart',async()=>{selected=(await api('/api/task/'+t.id+'/restart','POST')).id;lastTasksJson='';lastLogText='';await refresh();toast('Restarted')},'share'),
+          button('Delete',async()=>{
+            await api('/api/task/'+t.id+'/delete','POST');
+            if(selected===t.id){selected='';lastLogText='';$('log').textContent='Process deleted.';}
+            lastTasksJson='';await refresh();toast('Process removed');
+          },'danger')
         );
       }
     }
@@ -1843,10 +2132,25 @@ if __name__ == '__main__':
 
     host = os.environ.get('XNS_BIND', '0.0.0.0')
 
+    def find_free_port(preferred):
+        for cand in [preferred] + [secrets.randbelow(45000) + 15000 for _ in range(40)]:
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    s.bind((host, cand))
+                return cand
+            except OSError:
+                continue
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind((host, 0))
+            return s.getsockname()[1]
+
     if 'PORT' in os.environ or 'RENDER' in os.environ:
-        port = int(os.environ.get('PORT', 10000))
+        pref_port = int(os.environ.get('PORT', 10000))
+        port = find_free_port(pref_port)
         start_auto_pinger(port)
         print(f'Running on Cloud/Render HTTP port {port} | Admin Password: Xnshost2007')
+        print(f'Local URL: http://127.0.0.1:{port}')
         app.config['SESSION_COOKIE_SECURE'] = False
         app.run(host=host, port=port, threaded=True, debug=False)
     else:
@@ -1874,7 +2178,7 @@ if __name__ == '__main__':
             except OSError:
                 continue
         else:
-            sys.exit('No available port. Set XNS_PORT to another port.')
+            port = find_free_port(18080)
 
         from cryptography import x509
         from cryptography.x509.oid import NameOID
