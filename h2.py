@@ -132,40 +132,56 @@ def safe_extract_zip(p, file_storage):
 
 def resolve_smart_shell(p, cmd, req_cwd=''):
     proj_root = path(p)
+    resolved_cwd = ''
     if req_cwd:
         cand = path(p, req_cwd)
         if cand.is_dir():
-            return req_cwd, cmd
+            resolved_cwd = req_cwd
 
     low = cmd.strip().lower()
     zip_dirs = [d for d in sorted(proj_root.iterdir()) if d.is_dir() and not d.name.startswith('.')]
-
     parts = cmd.strip().split()
-    if len(parts) >= 2 and parts[0].lower() in ('node', 'nodejs', 'python', 'python3', 'py', 'bash', 'sh'):
-        target_arg = parts[1].strip("'\"")
-        if not (proj_root / target_arg).exists():
+
+    if not resolved_cwd:
+        if len(parts) >= 2 and parts[0].lower() in ('node', 'nodejs', 'python', 'python3', 'py', 'bash', 'sh'):
+            target_arg = parts[1].strip("'\"")
+            if not (proj_root / target_arg).exists():
+                for zd in zip_dirs:
+                    if (zd / target_arg).is_file():
+                        resolved_cwd = zd.name
+                        break
+                    for sub in zd.iterdir():
+                        if sub.is_dir() and (sub / target_arg).is_file():
+                            resolved_cwd = f"{zd.name}/{sub.name}"
+                            break
+                    if resolved_cwd:
+                        break
+
+        if not resolved_cwd and parts and parts[0].lower() in ('npm', 'npx', 'yarn', 'pnpm'):
+            if not (proj_root / 'package.json').is_file():
+                for zd in zip_dirs:
+                    if (zd / 'package.json').is_file():
+                        resolved_cwd = zd.name
+                        break
+                    for sub in zd.iterdir():
+                        if sub.is_dir() and (sub / 'package.json').is_file():
+                            resolved_cwd = f"{zd.name}/{sub.name}"
+                            break
+                    if resolved_cwd:
+                        break
+
+        if not resolved_cwd and 'requirements.txt' in low and not (proj_root / 'requirements.txt').is_file():
             for zd in zip_dirs:
-                if (zd / target_arg).is_file():
-                    return zd.name, cmd
-                for sub in zd.iterdir():
-                    if sub.is_dir() and (sub / target_arg).is_file():
-                        return f"{zd.name}/{sub.name}", cmd
+                if (zd / 'requirements.txt').is_file():
+                    resolved_cwd = zd.name
+                    break
 
-    if parts and parts[0].lower() in ('npm', 'npx', 'yarn', 'pnpm'):
-        if not (proj_root / 'package.json').is_file():
-            for zd in zip_dirs:
-                if (zd / 'package.json').is_file():
-                    return zd.name, cmd
-                for sub in zd.iterdir():
-                    if sub.is_dir() and (sub / 'package.json').is_file():
-                        return f"{zd.name}/{sub.name}", cmd
+    target_dir = path(p, resolved_cwd) if resolved_cwd else proj_root
+    if parts and parts[0].lower() in ('npm', 'node', 'nodejs') and not low.startswith('npm install') and not low.startswith('npm i '):
+        if (target_dir / 'package.json').is_file() and not (target_dir / 'node_modules').exists():
+            cmd = f'npm install --no-audit --no-fund && {cmd}'
 
-    if 'requirements.txt' in low and not (proj_root / 'requirements.txt').is_file():
-        for zd in zip_dirs:
-            if (zd / 'requirements.txt').is_file():
-                return zd.name, cmd
-
-    return '', cmd
+    return resolved_cwd, cmd
 
 def auto_install_dependencies(p, rel_folder=''):
     base = path(p, rel_folder) if rel_folder else path(p)
@@ -174,12 +190,12 @@ def auto_install_dependencies(p, rel_folder=''):
     cmds = []
     search_dirs = [base] + [d for d in sorted(base.iterdir()) if d.is_dir() and not d.name.startswith('.')]
     for d in search_dirs:
-        rel_d = str(d.relative_to(path(p))).replace('\\', '/')
-        prefix = f'cd "{rel_d}" && ' if rel_d != '.' else ''
-        if (d / 'package.json').is_file() and not (d / 'node_modules').exists():
-            cmds.append(f'{prefix}npm install --no-audit --no-fund')
+        rel_sub = str(d.relative_to(base)).replace('\\', '/')
+        prefix = f'cd "{rel_sub}" && ' if rel_sub != '.' else ''
+        if (d / 'package.json').is_file():
+            cmds.append(f'({prefix}npm install --no-audit --no-fund)')
         if (d / 'requirements.txt').is_file():
-            cmds.append(f'{prefix}"{sys.executable}" -m pip install -r requirements.txt')
+            cmds.append(f'({prefix}"{sys.executable}" -m pip install -r requirements.txt)')
     if not cmds:
         return None
     full_cmd = ' && '.join(cmds)
@@ -264,10 +280,18 @@ def launch(p, n, cmd=None, cwd_rel=''):
         if not f.is_file():
             abort(404, 'File missing')
         work_dir = f.parent
-        runtime = {'.py': [sys.executable, '-u'], '.js': ['node'], '.sh': ['bash']}.get(f.suffix.lower())
-        if not runtime:
+        ext = f.suffix.lower()
+        if ext not in ('.py', '.js', '.sh'):
             abort(400, 'Unsupported runtime')
-        cmd = runtime + [str(f)]
+        if ext == '.js' and (work_dir / 'package.json').is_file() and not (work_dir / 'node_modules').exists():
+            sh_cmd = f'npm install --no-audit --no-fund && node "{f.name}"'
+            cmd = ['cmd.exe', '/d', '/c', sh_cmd] if os.name == 'nt' else ['/bin/sh', '-c', sh_cmd]
+        elif ext == '.py' and (work_dir / 'requirements.txt').is_file() and not (work_dir / '.deps_ok').exists():
+            sh_cmd = f'"{sys.executable}" -m pip install -r requirements.txt && touch .deps_ok && "{sys.executable}" -u "{f.name}"'
+            cmd = ['cmd.exe', '/d', '/c', sh_cmd] if os.name == 'nt' else ['/bin/sh', '-c', sh_cmd]
+        else:
+            runtime = {'.py': [sys.executable, '-u'], '.js': ['node'], '.sh': ['bash']}[ext]
+            cmd = runtime + [str(f)]
     tid = uuid.uuid4().hex
     log = LOGDIR / (tid + '.log')
     out = log.open('ab', buffering=0)
@@ -290,7 +314,7 @@ def launch(p, n, cmd=None, cwd_rel=''):
 def send_stdin(t, text):
     proc = t['proc']
     if proc.poll() is not None:
-        abort(400, 'Process has already exited')
+        abort(400, 'Process stopped/exited — click Restart or Run first before sending input')
     if not proc.stdin:
         abort(400, 'Process stdin is closed')
     try:
@@ -765,84 +789,74 @@ def index():
 # ================= NEXT-GEN ULTRA-GLASS UI (ZERO-LAG) =================
 BASE_CSS = r'''
   :root{
-    --bg:#03060d;
-    --glass:linear-gradient(145deg, rgba(16,28,48,0.54), rgba(7,13,25,0.68));
-    --glass-sub:rgba(5,10,20,0.55);
-    --border:rgba(130,225,255,0.18);
+    --bg:#040812;
+    --glass:linear-gradient(155deg, rgba(16,29,50,0.86), rgba(8,15,28,0.92));
+    --glass-sub:rgba(6,12,23,0.78);
+    --border:rgba(110,215,255,0.18);
     --border-bright:rgba(52,245,197,0.52);
     --accent:#34f5c5;
     --accent2:#38bdf8;
     --purple:#a855f7;
     --danger:#ff6b81;
     --warn:#fbbf24;
-    --text:#eef8ff;
-    --muted:#87a6bf;
+    --text:#f0f9ff;
+    --muted:#8baac4;
   }
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
-  html{scroll-behavior:smooth}
   body{
     margin:0;min-height:100vh;color:var(--text);
     font:14px/1.5 'Inter','Segoe UI',system-ui,-apple-system,sans-serif;
-    background:
-      radial-gradient(circle at 14% 10%, rgba(56,189,248,0.22) 0%, transparent 44%),
-      radial-gradient(circle at 86% 85%, rgba(52,245,197,0.18) 0%, transparent 46%),
-      radial-gradient(circle at 50% 48%, rgba(168,85,247,0.12) 0%, transparent 58%),
-      #03060d;
+    background-color:#040812;
+    background-image:
+      radial-gradient(circle at 12% 8%, rgba(56,189,248,0.18) 0%, transparent 42%),
+      radial-gradient(circle at 88% 85%, rgba(52,245,197,0.15) 0%, transparent 45%),
+      radial-gradient(circle at 50% 45%, rgba(168,85,247,0.10) 0%, transparent 55%);
     overflow-x:hidden;
     position:relative;
   }
 
-  /* Foggy XNS Ambient Background Watermark (Non-intrusive) */
+  /* Lightweight 60fps Foggy XNS Watermark (Zero GPU Lag) */
   .xns-fog-bg{
     position:fixed;inset:0;z-index:0;pointer-events:none;user-select:none;
     overflow:hidden;display:flex;flex-direction:column;justify-content:space-around;align-items:center;
+    contain:strict;
   }
   .xns-fog-row{
-    white-space:nowrap;font-weight:900;letter-spacing:0.24em;
-    font-size:clamp(68px, 16vw, 185px);line-height:1;
-    color:rgba(195,238,255,0.032);
-    text-shadow:0 0 38px rgba(52,245,197,0.06), 0 0 85px rgba(56,189,248,0.05);
-    filter:blur(2.6px);
-    transform:rotate(-8deg) scale(1.06);
+    white-space:nowrap;font-weight:900;letter-spacing:0.26em;
+    font-size:clamp(64px, 16vw, 175px);line-height:1;
+    color:rgba(180,235,255,0.028);
+    text-shadow:0 0 28px rgba(52,245,197,0.07);
+    transform:rotate(-8deg) translateZ(0);
   }
   .xns-fog-row.alt{
-    color:rgba(168,85,247,0.028);
-    text-shadow:0 0 42px rgba(168,85,247,0.06), 0 0 90px rgba(52,245,197,0.04);
-    transform:rotate(-8deg) translateX(6%) scale(1.06);
+    color:rgba(168,85,247,0.024);
+    text-shadow:0 0 32px rgba(168,85,247,0.07);
+    transform:rotate(-8deg) translateX(6%) translateZ(0);
   }
   .xns-fog-mist{
     position:fixed;inset:0;z-index:0;pointer-events:none;
-    background:
-      radial-gradient(ellipse at 50% 50%, rgba(52,245,197,0.045) 0%, transparent 65%),
-      radial-gradient(ellipse at 20% 75%, rgba(56,189,248,0.05) 0%, transparent 55%);
-    filter:blur(18px);
+    background:radial-gradient(ellipse at 50% 45%, rgba(52,245,197,0.04) 0%, transparent 68%);
+    contain:strict;
   }
   header, main, section, .grid, .box, .modal-bg{position:relative;z-index:1}
   .modal-bg{z-index:999}
 
   .glass-card{
     background:var(--glass);
-    backdrop-filter:blur(18px) saturate(145%);
-    -webkit-backdrop-filter:blur(18px) saturate(145%);
     border:1px solid var(--border);
-    border-top-color:rgba(255,255,255,0.16);
-    border-left-color:rgba(255,255,255,0.12);
-    border-radius:20px;
-    box-shadow:0 16px 38px rgba(0,0,0,0.48), inset 0 1px 0 rgba(255,255,255,0.12);
-    transition:border-color .2s ease, box-shadow .2s ease;
-  }
-  .glass-card:hover{
-    border-color:rgba(52,245,197,0.34);
-    box-shadow:0 18px 42px rgba(0,0,0,0.55), inset 0 1px 0 rgba(255,255,255,0.16);
+    border-top-color:rgba(255,255,255,0.15);
+    border-left-color:rgba(255,255,255,0.11);
+    border-radius:18px;
+    box-shadow:0 12px 30px rgba(0,0,0,0.45), inset 0 1px 0 rgba(255,255,255,0.10);
   }
 
   header{
-    margin:12px;padding:16px 22px;
-    display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:14px;
+    margin:12px;padding:15px 20px;
+    display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;
   }
-  .brand{display:flex;align-items:center;gap:13px}
+  .brand{display:flex;align-items:center;gap:12px}
   .brand h1{
-    margin:0;font-size:22px;letter-spacing:1.6px;font-weight:800;
+    margin:0;font-size:21px;letter-spacing:1.5px;font-weight:800;
     background:linear-gradient(90deg,#34f5c5,#38bdf8,#c084fc);
     -webkit-background-clip:text;-webkit-text-fill-color:transparent;
   }
@@ -850,16 +864,16 @@ BASE_CSS = r'''
 
   .meters{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
   .meter{
-    background:rgba(5,10,18,0.85);border:1px solid rgba(52,245,197,0.22);
-    border-radius:12px;padding:6px 11px;min-width:86px;
+    background:rgba(5,10,18,0.88);border:1px solid rgba(52,245,197,0.22);
+    border-radius:12px;padding:6px 11px;min-width:84px;
   }
   .meter-top{display:flex;justify-content:space-between;font-size:11px;font-weight:700;color:#b8f9e6;margin-bottom:4px}
   .meter-bar{height:4px;border-radius:99px;background:rgba(255,255,255,0.08);overflow:hidden}
-  .meter-fill{height:100%;border-radius:99px;background:linear-gradient(90deg,#34f5c5,#38bdf8);transition:width .35s ease}
+  .meter-fill{height:100%;border-radius:99px;background:linear-gradient(90deg,#34f5c5,#38bdf8);transition:width .3s ease}
 
   .pill{
     padding:6px 13px;border-radius:999px;font-size:12px;font-weight:700;
-    background:rgba(52,245,197,0.11);border:1px solid rgba(52,245,197,0.3);color:#9bfbe2;
+    background:rgba(52,245,197,0.12);border:1px solid rgba(52,245,197,0.32);color:#9bfbe2;
   }
   .badge-live{
     display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:99px;
@@ -870,50 +884,49 @@ BASE_CSS = r'''
     font-size:11px;font-weight:600;background:rgba(255,255,255,0.06);color:var(--muted);
   }
 
-  section{padding:18px;margin:12px}
+  section{padding:16px;margin:12px}
   h2{
-    margin:0 0 12px;font-size:12px;text-transform:uppercase;letter-spacing:1.3px;
+    margin:0 0 11px;font-size:11.5px;text-transform:uppercase;letter-spacing:1.3px;
     color:var(--accent);display:flex;align-items:center;gap:8px;font-weight:700;
   }
   h2::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--accent);box-shadow:0 0 8px var(--accent)}
 
   input,textarea{
     font:inherit;background:var(--glass-sub);color:#f0f9ff;
-    border:1px solid rgba(120,175,215,0.25);border-radius:12px;
+    border:1px solid rgba(120,175,215,0.26);border-radius:12px;
     padding:10px 13px;margin:3px 0;outline:none;transition:border-color .15s ease;
   }
   input:focus,textarea:focus{border-color:var(--accent)}
   button{
     font:inherit;font-weight:600;font-size:12.5px;cursor:pointer;
-    background:rgba(52,245,197,0.11);color:#85f7d7;
-    border:1px solid rgba(52,245,197,0.3);border-radius:11px;
-    padding:8px 13px;margin:2px;transition:background .15s ease, transform .1s ease;
+    background:rgba(52,245,197,0.12);color:#85f7d7;
+    border:1px solid rgba(52,245,197,0.32);border-radius:11px;
+    padding:8px 13px;margin:2px;transition:transform .08s ease, background .12s ease;
   }
-  button:hover{background:rgba(52,245,197,0.22);border-color:var(--accent)}
-  button:active{transform:scale(0.97)}
+  button:active{transform:scale(0.96)}
   button.primary{
     background:linear-gradient(135deg,#34f5c5,#29b6f6);color:#031219;border:none;font-weight:700;
   }
   button.danger{
-    background:rgba(255,107,129,0.12);color:#ff94a4;border-color:rgba(255,107,129,0.32);
+    background:rgba(255,107,129,0.14);color:#ff94a4;border-color:rgba(255,107,129,0.34);
   }
-  button.danger:hover{background:rgba(255,107,129,0.24);border-color:#ff6b81}
   button.share{
-    background:rgba(56,189,248,0.13);color:#7dd3fc;border-color:rgba(56,189,248,0.34);
+    background:rgba(56,189,248,0.14);color:#7dd3fc;border-color:rgba(56,189,248,0.36);
   }
-  button.share:hover{background:rgba(56,189,248,0.25);border-color:#38bdf8}
   button.purple{
     background:rgba(168,85,247,0.16);color:#d8b4fe;border-color:rgba(168,85,247,0.4);
   }
-  button.purple:hover{background:rgba(168,85,247,0.28);border-color:#a855f7}
+  button.warn{
+    background:rgba(251,191,36,0.14);color:#fde68a;border-color:rgba(251,191,36,0.38);
+  }
 
   .term-wrap{
-    background:#03060c;border:1px solid rgba(52,245,197,0.28);
-    border-radius:14px;overflow:hidden;box-shadow:inset 0 2px 12px rgba(0,0,0,0.65);
+    background:#03070e;border:1px solid rgba(52,245,197,0.3);
+    border-radius:14px;overflow:hidden;box-shadow:inset 0 2px 10px rgba(0,0,0,0.65);
   }
   .term-head{
-    background:rgba(15,25,42,0.9);padding:8px 13px;
-    border-bottom:1px solid rgba(255,255,255,0.07);
+    background:rgba(14,24,40,0.95);padding:8px 13px;
+    border-bottom:1px solid rgba(255,255,255,0.08);
     display:flex;align-items:center;justify-content:space-between;gap:8px;
     font-size:11.5px;color:var(--muted);
   }
@@ -925,7 +938,7 @@ BASE_CSS = r'''
   }
   .stdin-bar{
     display:flex;align-items:center;gap:6px;padding:8px 10px;
-    background:rgba(10,18,30,0.95);border-top:1px solid rgba(52,245,197,0.22);
+    background:rgba(9,17,29,0.98);border-top:1px solid rgba(52,245,197,0.24);
   }
   .stdin-prompt{color:var(--accent);font-family:monospace;font-weight:800;font-size:14px;padding-left:4px}
   .stdin-bar input{
@@ -935,59 +948,52 @@ BASE_CSS = r'''
   .stdin-bar input:focus{box-shadow:none}
 
   textarea,pre{
-    width:100%;background:#03070d;border:1px solid rgba(120,175,215,0.2);
+    width:100%;background:#03070e;border:1px solid rgba(120,175,215,0.22);
     border-radius:12px;padding:13px;white-space:pre-wrap;overflow:auto;
     font-family:'JetBrains Mono','Fira Code',monospace;font-size:12.5px;color:#cde6f7;
   }
   textarea{min-height:230px;margin-top:8px}
   [hidden]{display:none!important}
 
+  /* Clean 2-Row Flex Layout so narrow mobile screens never squish long filenames into vertical columns */
   .line{
-    display:flex;align-items:center;flex-wrap:wrap;gap:6px;
-    background:rgba(8,15,28,0.52);
-    backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);
+    display:flex;flex-direction:column;align-items:stretch;gap:8px;
+    background:rgba(8,15,28,0.74);
     border:1px solid rgba(255,255,255,0.08);
-    border-radius:13px;padding:9px 12px;margin-top:8px;
-    transition:border-color .15s ease, background .15s ease;
+    border-radius:14px;padding:11px 13px;margin-top:8px;
   }
-  .line:hover{background:rgba(12,23,42,0.68);border-color:rgba(52,245,197,0.24)}
+  .line.active{border-color:var(--accent);background:rgba(13,29,46,0.92)}
+  .line span{
+    display:block;width:100%;overflow-wrap:anywhere;word-break:break-word;
+    font-weight:600;font-size:13px;color:#e6f6ff;line-height:1.4;
+  }
+  .line-btns{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .line-btns button{margin:0;padding:6px 11px;font-size:12px}
+
   .file-toolbar{
     display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;
-    margin-top:10px;padding:8px 11px;border-radius:13px;
-    background:rgba(6,12,24,0.48);border:1px solid rgba(130,225,255,0.14);
+    margin-top:10px;padding:8px 12px;border-radius:13px;
+    background:rgba(7,14,26,0.72);border:1px solid rgba(130,225,255,0.16);
   }
   .file-toolbar-info{font-size:12px;color:var(--muted);font-weight:600}
   .file-toolbar-btns{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-  button.warn{
-    background:rgba(251,191,36,0.13);color:#fde68a;border-color:rgba(251,191,36,0.36);
-  }
-  button.warn:hover{background:rgba(251,191,36,0.25);border-color:#fbbf24}
-  .line.active{border-color:var(--accent);background:rgba(13,28,42,0.88)}
-  .line span{flex:1;overflow-wrap:anywhere;font-weight:500}
   .row-inputs{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
   .row-inputs input{flex:1;min-width:130px}
 
   .zip-crumb{
     display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;
     margin-top:8px;padding:9px 13px;border-radius:13px;
-    background:linear-gradient(135deg, rgba(56,189,248,0.16), rgba(168,85,247,0.14));
-    backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
-    border:1px solid rgba(56,189,248,0.38);
-    box-shadow:0 6px 20px rgba(0,0,0,0.3);
+    background:linear-gradient(135deg, rgba(56,189,248,0.18), rgba(168,85,247,0.16));
+    border:1px solid rgba(56,189,248,0.4);
   }
   .zip-crumb-path{font-size:12.5px;font-weight:700;color:#bae6fd;display:flex;align-items:center;gap:6px}
   .line.zip-folder{
-    background:linear-gradient(135deg, rgba(16,32,58,0.68), rgba(12,22,42,0.78));
-    border-color:rgba(56,189,248,0.32);
-  }
-  .line.zip-folder:hover{
-    border-color:rgba(56,189,248,0.62);
-    background:linear-gradient(135deg, rgba(20,40,72,0.8), rgba(14,26,48,0.88));
-    box-shadow:0 8px 22px rgba(56,189,248,0.14);
+    background:linear-gradient(135deg, rgba(16,32,58,0.82), rgba(11,22,42,0.88));
+    border-color:rgba(56,189,248,0.34);
   }
   .zip-tag{
     display:inline-block;padding:2px 8px;border-radius:99px;font-size:10.5px;font-weight:700;
-    background:rgba(56,189,248,0.16);color:#7dd3fc;border:1px solid rgba(56,189,248,0.35);
+    background:rgba(56,189,248,0.18);color:#7dd3fc;border:1px solid rgba(56,189,248,0.38);
     margin-left:6px;vertical-align:middle;
   }
 
@@ -996,7 +1002,7 @@ BASE_CSS = r'''
     padding:11px 16px;border-radius:12px;font-size:13px;font-weight:600;
     background:#0c1624;border:1px solid var(--accent);color:#fff;
     box-shadow:0 10px 25px rgba(0,0,0,0.6);
-    transform:translateY(80px);opacity:0;transition:transform .22s ease, opacity .22s ease;pointer-events:none;
+    transform:translateY(80px);opacity:0;transition:transform .2s ease, opacity .2s ease;pointer-events:none;
   }
   #toast.show{transform:translateY(0);opacity:1}
 '''
@@ -1191,7 +1197,13 @@ function button(label,fn,cls=''){
 }
 function row(box,label,isActive=false){
   let d=document.createElement('div');d.className='line'+(isActive?' active':'');
-  let s=document.createElement('span');s.textContent=label;d.append(s);box.append(d);return d;
+  let s=document.createElement('span');s.textContent=label;
+  let bWrap=document.createElement('div');bWrap.className='line-btns';
+  d.append(s,bWrap);box.append(d);
+  d._btns=bWrap;
+  const origAppend=d.append.bind(d);
+  d.append=(...nodes)=>bWrap.append(...nodes);
+  return d;
 }
 
 async function lockWorkspace(){
@@ -1277,8 +1289,8 @@ async function loadFiles(){
     s.innerHTML=`📦 <b>${zname}</b> <span class="zip-tag">${info.count} files · ${fmtSize(info.size)}</span>`;
     s.style.cursor='pointer';
     s.onclick=()=>{currentZip=zname;loadFiles()};
-    d.append(s);
-    d.append(
+    let bWrap=document.createElement('div');bWrap.className='line-btns';
+    bWrap.append(
       button('📂 Open',()=>{currentZip=zname;loadFiles()},'share'),
       button('🗑 Delete',async()=>{
         if(confirm('Delete entire ZIP folder '+zname+' and its '+info.count+' files?')){
@@ -1288,6 +1300,7 @@ async function loadFiles(){
         }
       },'danger')
     );
+    d.append(s,bWrap);
     $('files').append(d);
   }
 
@@ -1433,7 +1446,7 @@ async function refresh(){
 }
 
 loadFiles();refresh();
-setInterval(()=>refresh().catch(()=>{}),1500);
+setInterval(()=>{if(!document.hidden)refresh().catch(()=>{})},2000);
 </script></body></html>'''
 
 HTML = r'''<!doctype html>
@@ -1698,7 +1711,13 @@ function button(label,fn,cls=''){
 }
 function row(box,label,isActive=false){
   let d=document.createElement('div');d.className='line'+(isActive?' active':'');
-  let s=document.createElement('span');s.textContent=label;d.append(s);box.append(d);return d;
+  let s=document.createElement('span');s.textContent=label;
+  let bWrap=document.createElement('div');bWrap.className='line-btns';
+  d.append(s,bWrap);box.append(d);
+  d._btns=bWrap;
+  const origAppend=d.append.bind(d);
+  d.append=(...nodes)=>bWrap.append(...nodes);
+  return d;
 }
 function requireProject(){
   if(!project)throw Error('Create or select a project first');
@@ -2001,8 +2020,8 @@ async function files(){
     s.innerHTML=`📦 <b>${zname}</b> <span class="zip-tag">${info.count} files · ${fmtSize(info.size)}</span>`;
     s.style.cursor='pointer';
     s.onclick=()=>{currentZip=zname;files()};
-    d.append(s);
-    d.append(
+    let bWrap=document.createElement('div');bWrap.className='line-btns';
+    bWrap.append(
       button('📂 Open',()=>{currentZip=zname;files()},'share'),
       button('🗑 Delete',async()=>{
         if(confirm('Delete entire ZIP folder '+zname+' and its '+info.count+' files?')){
@@ -2012,6 +2031,7 @@ async function files(){
         }
       },'danger')
     );
+    d.append(s,bWrap);
     $('files').append(d);
   }
 
@@ -2188,7 +2208,7 @@ async function init(){
   $('panel').hidden=false;
   $('btnAllStats').hidden=false;
   await refresh();
-  if(!timer)timer=setInterval(()=>refresh().catch(e=>toast(e.message)),1500);
+  if(!timer)timer=setInterval(()=>{if(!document.hidden)refresh().catch(e=>toast(e.message))},2000);
 }
 if(csrf)init().catch(e=>toast(e.message));
 </script>
